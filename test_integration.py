@@ -74,4 +74,28 @@ class ApiFlow(unittest.TestCase):
         self.assertEqual(result.returncode,0,msg=result.stdout+'\n'+result.stderr+'\n'+pathlib.Path(self.log_path).read_text(errors='replace'))
         self.assertIn('Orders created: 200',result.stdout)
 
+
+class DispatchBenchmark(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp=tempfile.TemporaryDirectory(); cls.db=str(pathlib.Path(cls.tmp.name)/'dispatch.sqlite3')
+        cls.log_path=str(pathlib.Path(cls.tmp.name)/'server.log'); cls.log_file=open(cls.log_path,'w+')
+        with socket.socket() as s: s.bind(('127.0.0.1',0)); cls.port=s.getsockname()[1]
+        cls.base=f'http://127.0.0.1:{cls.port}'; env=os.environ.copy(); env.update({'PORT':str(cls.port),'HOST':'127.0.0.1','TOMATO_DB':cls.db,'RATE_LIMIT_PER_MINUTE':'10000','ENABLE_EVAL_ACTORS':'true'})
+        cls.proc=subprocess.Popen([sys.executable,str(ROOT/'server.py')],cwd=ROOT,env=env,stdout=cls.log_file,stderr=subprocess.STDOUT)
+        for _ in range(100):
+            try:
+                with urllib.request.urlopen(cls.base+'/docs',timeout=.2): break
+            except Exception: time.sleep(.05)
+        else: raise RuntimeError('API did not start')
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.proc.terminate(); cls.proc.wait(timeout=5); cls.log_file.close(); cls.tmp.cleanup()
+
+    def test_300_order_dispatch_benchmark(self):
+        result=subprocess.run([sys.executable,str(ROOT/'simulator.py'),'--base',self.base,'--dispatch','--orders','300','--riders','100'],cwd=ROOT,capture_output=True,text=True,timeout=150)
+        self.assertEqual(result.returncode,0,msg=result.stdout+'\n'+result.stderr+'\n'+pathlib.Path(self.log_path).read_text(errors='replace')[-5000:])
+        self.assertIn('Offers assigned: 300/300',result.stdout)
+
 if __name__=='__main__': unittest.main()

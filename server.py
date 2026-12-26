@@ -289,6 +289,11 @@ class Handler(BaseHTTPRequestHandler):
         except PermissionError as e: return self.send_json(401 if str(e)=='unauthorized' else 403,{'error':{'code':str(e).upper(),'message':str(e)}})
         except Exception as e: print('request error:',e,flush=True); return self.send_json(500,{'error':{'code':'INTERNAL_ERROR','message':'internal server error'}})
 
+class TomatoHTTPServer(ThreadingHTTPServer):
+    request_queue_size=256
+    daemon_threads=True
+    allow_reuse_address=True
+
 if __name__=='__main__':
     init_db(); host=os.environ.get('HOST','0.0.0.0'); port=int(os.environ.get('PORT','8000'))
-    print(f'Tomato Live listening on {host}:{port}',flush=True); ThreadingHTTPServer((host,port),Handler).serve_forever()
+    print(f'Tomato Live listening on {host}:{port}',flush=True); TomatoHTTPServer((host,port),Handler).serve_forever()
