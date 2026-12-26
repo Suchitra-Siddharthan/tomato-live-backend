@@ -43,10 +43,14 @@ class ApiFlow(unittest.TestCase):
         self.assertEqual(call(self.base,'POST','/api/payments/webhook',body,extra={'X-Signature':f't={stamp},v1={sig}'})[1].get('duplicate'),True)
         self.assertEqual(call(self.base,'POST',f"/api/orders/{order['id']}/status",{'status':'READY'},restaurant['token'])[0],409)
         call(self.base,'POST',f"/api/orders/{order['id']}/status",{'status':'ACCEPTED'},restaurant['token'])
+        c=sqlite3.connect(self.db); c.execute("UPDATE actors SET updated=? WHERE role='rider'",(time.time()-120,)); c.commit(); c.close()
         call(self.base,'POST',f"/api/orders/{order['id']}/status",{'status':'READY'},restaurant['token'])
-        time.sleep(.2)
+        call(self.base,'POST',f"/api/riders/{rider1['id']}/location",{'lat':40.7,'lng':-74.0},rider1['token'])
+        call(self.base,'POST',f"/api/riders/{rider2['id']}/location",{'lat':40.701,'lng':-74.001},rider2['token'])
+        time.sleep(.3)
         # Add a competing valid offer to exercise atomic parallel acceptance.
-        c=sqlite3.connect(self.db); first=c.execute("SELECT rider_id FROM offers WHERE order_id=? AND state='OPEN' LIMIT 1",(order['id'],)).fetchone()[0]; c.commit()
+        c=sqlite3.connect(self.db); live=c.execute("SELECT COUNT(*) FROM offers WHERE order_id=? AND state='OPEN' AND expires>?",(order['id'],time.time())).fetchone()[0]; self.assertEqual(live,1)
+        first=c.execute("SELECT rider_id FROM offers WHERE order_id=? AND state='OPEN' LIMIT 1",(order['id'],)).fetchone()[0]; c.commit()
         first_rider=rider1 if first==rider1['id'] else rider2; other_rider=rider2 if first==rider1['id'] else rider1
         c.execute("INSERT INTO offers(id,order_id,rider_id,expires,state) VALUES(?,?,?,?, 'OPEN')",('competing-'+uuid.uuid4().hex,order['id'],other_rider['id'],time.time()+30)); c.commit(); c.close()
         _,offers1=call(self.base,'GET',f"/api/riders/{rider1['id']}/offers",token=rider1['token'])

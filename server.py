@@ -93,9 +93,13 @@ def dispatch(order_id):
         c.execute('BEGIN IMMEDIATE')
         o=c.execute("SELECT * FROM orders WHERE id=?",(order_id,)).fetchone()
         if not o or o['status']!='READY' or o['rider_id']: c.rollback(); return
+        now=time.time()
+        c.execute("UPDATE offers SET state='EXPIRED' WHERE order_id=? AND state='OPEN' AND expires<=?",(order_id,now))
+        pending=c.execute("SELECT 1 FROM offers WHERE order_id=? AND state='OPEN' AND expires>? LIMIT 1",(order_id,now)).fetchone()
+        if pending: c.commit(); return
         restaurant=c.execute("SELECT lat,lng FROM actors WHERE id=? AND role='restaurant'",(o['restaurant_id'],)).fetchone()
         origin=(restaurant['lat'],restaurant['lng']) if restaurant and restaurant['lat'] is not None else (o['lat'],o['lng'])
-        riders=c.execute("SELECT a.*, (SELECT COUNT(*) FROM orders z WHERE z.rider_id=a.id AND z.status IN ('ACCEPTED','READY','PICKED_UP')) + (SELECT COUNT(*) FROM offers f WHERE f.rider_id=a.id AND f.state='OPEN' AND f.expires>?) booked FROM actors a WHERE a.role='rider' AND a.updated>? AND a.lat IS NOT NULL",(time.time(),time.time()-60)).fetchall()
+        riders=c.execute("SELECT a.*, (SELECT COUNT(*) FROM orders z WHERE z.rider_id=a.id AND z.status IN ('ACCEPTED','READY','PICKED_UP')) + (SELECT COUNT(*) FROM offers f WHERE f.rider_id=a.id AND f.state='OPEN' AND f.expires>?) booked FROM actors a WHERE a.role='rider' AND a.updated>? AND a.lat IS NOT NULL",(now,now-60)).fetchall()
         previously={x[0] for x in c.execute('SELECT rider_id FROM offers WHERE order_id=?',(order_id,)).fetchall()}
         candidates=sorted(((distance(origin[0],origin[1],r['lat'],r['lng']),r) for r in riders if r['booked']<r['capacity'] and r['id'] not in previously),key=lambda item:item[0])
         for meters,r in candidates:
