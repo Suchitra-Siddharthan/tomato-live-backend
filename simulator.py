@@ -1,7 +1,7 @@
 """Dispatch load driver: 200 orders and 100 moving riders by default."""
-import argparse, concurrent.futures, hashlib, hmac, json, random, threading, time, urllib.error, urllib.request
+import argparse, concurrent.futures, hashlib, hmac, json, os, random, threading, time, urllib.error, urllib.request
 
-SECRET='whsec_aiopen_r2_test'
+WEBHOOK_SECRET=os.environ.get('WEBHOOK_SECRET','')
 def request(base,method,path,data=None,token=None,headers=None):
     payload=json.dumps(data,separators=(',',':')).encode() if data is not None else None
     h={'Content-Type':'application/json',**(headers or {})}
@@ -24,9 +24,10 @@ def request(base,method,path,data=None,token=None,headers=None):
 
 def post(base,path,data,token=None,headers=None): return request(base,'POST',path,data,token,headers)
 def signed_payment(base,oid,total):
+    if not WEBHOOK_SECRET: raise RuntimeError('WEBHOOK_SECRET must be set to run payment dispatch')
     body={'id':'sim-'+oid,'type':'payment.succeeded','data':{'order_id':oid,'amount':total}}
     raw=json.dumps(body,separators=(',',':')).encode(); stamp=int(time.time())
-    sig=hmac.new(SECRET.encode(),str(stamp).encode()+b'.'+raw,hashlib.sha256).hexdigest()
+    sig=hmac.new(WEBHOOK_SECRET.encode(),str(stamp).encode()+b'.'+raw,hashlib.sha256).hexdigest()
     return request(base,'POST','/api/payments/webhook',body,headers={'X-Signature':f't={stamp},v1={sig}'})
 
 def main():
@@ -37,12 +38,18 @@ def main():
     print(f"Actors provisioned: {args.riders} riders, {args.orders} customers",flush=True)
     riders=actors['riders']; restaurant=actors['restaurants'][0]; customers=actors['customers']
     stop=threading.Event()
+    ping_lock=threading.Lock(); ping_errors=[]; ping_successes=0
     def move(r):
+        nonlocal ping_successes
         while not stop.is_set():
-            try: post(base,f"/api/riders/{r['id']}/location",{'lat':40.7128+random.uniform(-.02,.02),'lng':-74.0060+random.uniform(-.02,.02)},r['token'])
-            except Exception: pass
+            try:
+                post(base,f"/api/riders/{r['id']}/location",{'lat':40.7128+random.uniform(-.02,.02),'lng':-74.0060+random.uniform(-.02,.02)},r['token'])
+                with ping_lock: ping_successes+=1
+            except Exception as exc:
+                with ping_lock: ping_errors.append(str(exc))
             stop.wait(5)
-    for rider in riders: threading.Thread(target=move,args=(rider,),daemon=True).start()
+    move_threads=[threading.Thread(target=move,args=(rider,),daemon=True) for rider in riders]
+    for thread in move_threads: thread.start()
     assigned={}; in_flight=set(); assignment_lock=threading.Lock(); monitor_stop=threading.Event(); deadline=[None]
     offers_seen=set(); acceptance_attempts=0; accepted_responses=0; rejected={}; network_errors=[]; watcher_errors=[]
     def poll_one(rider):
@@ -118,6 +125,12 @@ def main():
         monitor.join(120)
         monitor_stop.set(); monitor.join(timeout=2)
     stop.set()
+    join_deadline=time.time()+5
+    for thread in move_threads:
+        remaining=join_deadline-time.time()
+        if remaining<=0: break
+        thread.join(timeout=remaining)
+    if ping_errors: network_errors.extend(ping_errors)
     if args.dispatch:
         if args.accept:
             with concurrent.futures.ThreadPoolExecutor(max_workers=min(20,len(customers))) as pool:
@@ -129,11 +142,13 @@ def main():
             unique_orders=len({order['id'] for order in persisted if order.get('rider_id')})
             max_load=max(rider_load.values(),default=0)
             persisted_count=sum(bool(o.get('rider_id')) for o in persisted)
-            print(f"Orders created: {len(order_ids)}; offer IDs observed: {len(offers_seen)}; acceptance requests attempted: {acceptance_attempts}; successful acceptance responses: {accepted_responses}; persisted rider assignments: {persisted_count}/{len(order_ids)}; unique assigned orders: {unique_orders}; max rider load: {max_load}/{capacity}; rejected offers: {rejected}; network errors: {len(network_errors)}; network error samples: {network_errors[:5]}; watcher errors: {watcher_errors[:5]}; elapsed: {time.time()-started:.1f}s")
-            if persisted_count!=len(order_ids) or unique_orders!=len(order_ids) or max_load>capacity: raise SystemExit('Not every order has one persisted rider assignment within rider capacity')
+            capacity_violations=sum(load>capacity for load in rider_load.values())
+            duplicate_assignments=persisted_count-unique_orders
+            print(f"Orders created: {len(order_ids)}; offer IDs observed: {len(offers_seen)}; acceptance requests attempted: {acceptance_attempts}; successful acceptance responses: {accepted_responses}; persisted rider assignments: {persisted_count}/{len(order_ids)}; unique assigned orders: {unique_orders}; duplicate assignments: {duplicate_assignments}; max rider load: {max_load}/{capacity}; capacity violations: {capacity_violations}; location pings succeeded: {ping_successes}; location ping errors: {len(ping_errors)}; rejected offers: {rejected}; network errors: {len(network_errors)}; network error samples: {network_errors[:5]}; watcher errors: {watcher_errors[:5]}; elapsed: {time.time()-started:.1f}s")
+            if persisted_count!=len(order_ids) or unique_orders!=len(order_ids) or duplicate_assignments or capacity_violations: raise SystemExit('Not every order has one persisted rider assignment within rider capacity')
         else:
-            print(f"Offers assigned: {len(assigned)}/{len(order_ids)}; riders: {len(riders)}; duplicate order offers: {len(order_ids)-len(assigned)}; elapsed: {time.time()-started:.1f}s")
+            print(f"Offers assigned: {len(assigned)}/{len(order_ids)}; riders: {len(riders)}; location pings succeeded: {ping_successes}; location ping errors: {len(ping_errors)}; duplicate order offers: {len(order_ids)-len(assigned)}; elapsed: {time.time()-started:.1f}s")
             if len(assigned)!=len(order_ids): raise SystemExit('Not every order received a dispatch offer within 120 seconds')
-    else: print(f"Orders created: {len(order_ids)}; riders moving: {len(riders)}; elapsed: {time.time()-started:.1f}s")
+    else: print(f"Orders created: {len(order_ids)}; riders moving: {len(riders)}; location pings succeeded: {ping_successes}; location ping errors: {len(ping_errors)}; elapsed: {time.time()-started:.1f}s")
 
 if __name__=='__main__': main()

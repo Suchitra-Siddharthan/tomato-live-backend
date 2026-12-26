@@ -1,21 +1,289 @@
 {
   "openapi": "3.0.3",
-  "info": {"title": "Tomato Live API", "version": "1.0.0"},
+  "info": {
+    "title": "Tomato Live API",
+    "version": "1.0.0",
+    "description": "Order, dispatch, rider tracking, payment and support API."
+  },
   "servers": [{"url": "/"}],
   "components": {
-    "securitySchemes": {"BearerAuth": {"type": "http", "scheme": "bearer"}},
-    "schemas": {"Error": {"type": "object", "properties": {"error": {"type": "object", "properties": {"code": {"type": "string"}, "message": {"type": "string"}}, "required": ["code", "message"]}}, "required": ["error"]}}
+    "securitySchemes": {
+      "BearerAuth": {"type": "http", "scheme": "bearer"}
+    },
+    "schemas": {
+      "Error": {
+        "type": "object",
+        "required": ["error"],
+        "properties": {
+          "error": {
+            "type": "object",
+            "required": ["code", "message"],
+            "properties": {"code": {"type": "string"}, "message": {"type": "string"}}
+          }
+        }
+      },
+      "Actor": {
+        "type": "object",
+        "required": ["id", "token"],
+        "properties": {"id": {"type": "string"}, "token": {"type": "string"}}
+      },
+      "Rider": {
+        "allOf": [
+          {"$ref": "#/components/schemas/Actor"},
+          {
+            "type": "object",
+            "required": ["capacity"],
+            "properties": {"capacity": {"type": "integer", "minimum": 1}}
+          }
+        ]
+      },
+      "EvalActorsInput": {
+        "type": "object",
+        "required": ["riders", "restaurants", "customers", "near", "rider_capacity"],
+        "properties": {
+          "riders": {"type": "integer", "minimum": 0, "maximum": 1000},
+          "restaurants": {"type": "integer", "minimum": 0, "maximum": 1000},
+          "customers": {"type": "integer", "minimum": 0, "maximum": 1000},
+          "near": {
+            "type": "object",
+            "required": ["lat", "lng"],
+            "properties": {
+              "lat": {"type": "number", "minimum": -90, "maximum": 90},
+              "lng": {"type": "number", "minimum": -180, "maximum": 180}
+            }
+          },
+          "rider_capacity": {"type": "integer", "minimum": 1, "maximum": 100}
+        }
+      },
+      "EvalActorsResponse": {
+        "type": "object",
+        "required": ["riders", "restaurants", "customers"],
+        "properties": {
+          "riders": {"type": "array", "items": {"$ref": "#/components/schemas/Rider"}},
+          "restaurants": {"type": "array", "items": {"$ref": "#/components/schemas/Actor"}},
+          "customers": {"type": "array", "items": {"$ref": "#/components/schemas/Actor"}}
+        }
+      },
+      "OrderInput": {
+        "type": "object",
+        "required": ["restaurant_id", "lat", "lng", "total"],
+        "properties": {
+          "restaurant_id": {"type": "string"},
+          "lat": {"type": "number", "minimum": -90, "maximum": 90},
+          "lng": {"type": "number", "minimum": -180, "maximum": 180},
+          "total": {"type": "number", "minimum": 0}
+        }
+      },
+      "Order": {
+        "type": "object",
+        "required": ["id", "status", "total"],
+        "properties": {
+          "id": {"type": "string"},
+          "status": {"type": "string"},
+          "total": {"type": "number"},
+          "rider_id": {"type": "string", "nullable": true}
+        }
+      },
+      "OrderStatusInput": {
+        "type": "object",
+        "required": ["status"],
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": ["ACCEPTED", "READY", "PICKED_UP", "DELIVERED", "CANCELLED"]
+          }
+        }
+      },
+      "LocationInput": {
+        "type": "object",
+        "required": ["lat", "lng"],
+        "properties": {
+          "lat": {"type": "number", "minimum": -90, "maximum": 90},
+          "lng": {"type": "number", "minimum": -180, "maximum": 180}
+        }
+      },
+      "Offer": {
+        "type": "object",
+        "required": ["offer_id", "order_id"],
+        "properties": {"offer_id": {"type": "string"}, "order_id": {"type": "string"}}
+      },
+      "OffersResponse": {
+        "type": "object",
+        "required": ["offers"],
+        "properties": {"offers": {"type": "array", "items": {"$ref": "#/components/schemas/Offer"}}}
+      },
+      "PaymentWebhook": {
+        "type": "object",
+        "required": ["id", "type", "data"],
+        "properties": {
+          "id": {"type": "string"},
+          "type": {"type": "string", "enum": ["payment.succeeded"]},
+          "data": {
+            "type": "object",
+            "required": ["order_id", "amount"],
+            "properties": {"order_id": {"type": "string"}, "amount": {"type": "number"}}
+          }
+        }
+      },
+      "SupportQuestion": {
+        "type": "object",
+        "required": ["order_id", "question"],
+        "properties": {"order_id": {"type": "string"}, "question": {"type": "string"}}
+      },
+      "SupportAnswer": {
+        "type": "object",
+        "required": ["answer", "order_id", "status", "delay_reason", "tool_calls"],
+        "properties": {
+          "answer": {"type": "string"},
+          "order_id": {"type": "string"},
+          "status": {"type": "string"},
+          "delay_reason": {"type": "string"},
+          "tool_calls": {"type": "array", "items": {"type": "string"}}
+        }
+      }
+    }
   },
   "paths": {
-    "/api/eval/actors": {"post": {"summary": "Create evaluation actors", "responses": {"201": {"description": "Actor ids and tokens"}}}},
-    "/api/orders": {"post": {"security": [{"BearerAuth": []}], "parameters": [{"in": "header", "name": "Idempotency-Key", "required": true, "schema": {"type": "string"}}], "responses": {"201": {"description": "Created or replayed order"}}}},
-    "/api/orders/{id}": {"get": {"security": [{"BearerAuth": []}], "parameters": [{"in": "path", "name": "id", "required": true, "schema": {"type": "string"}}], "responses": {"200": {"description": "Order with id, status and total"}}}},
-    "/api/orders/{id}/status": {"post": {"security": [{"BearerAuth": []}], "responses": {"200": {"description": "Updated order"}, "409": {"description": "Illegal state transition"}}}},
-    "/api/orders/{id}/track": {"get": {"security": [{"BearerAuth": []}], "responses": {"200": {"description": "Server sent event stream"}}}},
-    "/api/riders/{id}/location": {"post": {"security": [{"BearerAuth": []}], "responses": {"200": {"description": "Location updated"}}}},
-    "/api/riders/{id}/offers": {"get": {"security": [{"BearerAuth": []}], "responses": {"200": {"description": "Open rider offers"}}}},
-    "/api/riders/{id}/offers/{offerId}/accept": {"post": {"security": [{"BearerAuth": []}], "responses": {"200": {"description": "Offer accepted"}, "409": {"description": "Expired or claimed offer"}}}},
-    "/api/payments/webhook": {"post": {"responses": {"200": {"description": "Event accepted idempotently"}, "401": {"description": "Invalid signature"}}}},
-    "/api/support/ask": {"post": {"security": [{"BearerAuth": []}], "responses": {"200": {"description": "Grounded order support response"}}}}
+    "/api/eval/actors": {
+      "post": {
+        "summary": "Create evaluation actors",
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/EvalActorsInput"}}}
+        },
+        "responses": {
+          "201": {"description": "Actor IDs, bearer tokens and rider capacities", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/EvalActorsResponse"}}}},
+          "404": {"description": "Evaluation actor hook disabled", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+        }
+      }
+    },
+    "/api/orders": {
+      "post": {
+        "summary": "Create or replay an idempotent customer order",
+        "security": [{"BearerAuth": []}],
+        "parameters": [{"in": "header", "name": "Idempotency-Key", "required": true, "schema": {"type": "string", "maxLength": 200}}],
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/OrderInput"}}}
+        },
+        "responses": {
+          "201": {"description": "Created or replayed order", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Order"}}}},
+          "400": {"description": "Invalid order input", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "401": {"description": "Authentication required", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+        }
+      }
+    },
+    "/api/orders/{id}": {
+      "get": {
+        "summary": "Get an order",
+        "security": [{"BearerAuth": []}],
+        "parameters": [{"in": "path", "name": "id", "required": true, "schema": {"type": "string"}}],
+        "responses": {
+          "200": {"description": "Order including id, status and total", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Order"}}}},
+          "403": {"description": "Not permitted to read this order", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "404": {"description": "Order not found", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+        }
+      }
+    },
+    "/api/orders/{id}/status": {
+      "post": {
+        "summary": "Advance or cancel an order",
+        "security": [{"BearerAuth": []}],
+        "parameters": [{"in": "path", "name": "id", "required": true, "schema": {"type": "string"}}],
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/OrderStatusInput"}}}
+        },
+        "responses": {
+          "200": {"description": "Updated order", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Order"}}}},
+          "409": {"description": "Illegal or concurrent transition", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+        }
+      }
+    },
+    "/api/orders/{id}/track": {
+      "get": {
+        "summary": "Subscribe to order updates over SSE",
+        "security": [{"BearerAuth": []}],
+        "parameters": [
+          {"in": "path", "name": "id", "required": true, "schema": {"type": "string"}},
+          {"in": "header", "name": "Last-Event-ID", "required": false, "schema": {"type": "integer"}}
+        ],
+        "responses": {
+          "200": {"description": "SSE snapshot and order/location events", "content": {"text/event-stream": {"schema": {"type": "string"}}}},
+          "401": {"description": "Authentication required", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+        }
+      }
+    },
+    "/api/riders/{id}/location": {
+      "post": {
+        "summary": "Update a rider location",
+        "security": [{"BearerAuth": []}],
+        "parameters": [{"in": "path", "name": "id", "required": true, "schema": {"type": "string"}}],
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/LocationInput"}}}
+        },
+        "responses": {
+          "200": {"description": "Location updated"},
+          "400": {"description": "Invalid coordinates", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "403": {"description": "Rider ID mismatch", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+        }
+      }
+    },
+    "/api/riders/{id}/offers": {
+      "get": {
+        "summary": "List a rider's open offers",
+        "security": [{"BearerAuth": []}],
+        "parameters": [{"in": "path", "name": "id", "required": true, "schema": {"type": "string"}}],
+        "responses": {
+          "200": {"description": "Open offers", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/OffersResponse"}}}},
+          "403": {"description": "Rider ID mismatch", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+        }
+      }
+    },
+    "/api/riders/{id}/offers/{offerId}/accept": {
+      "post": {
+        "summary": "Accept a rider offer",
+        "security": [{"BearerAuth": []}],
+        "parameters": [
+          {"in": "path", "name": "id", "required": true, "schema": {"type": "string"}},
+          {"in": "path", "name": "offerId", "required": true, "schema": {"type": "string"}}
+        ],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object"}}}},
+        "responses": {
+          "200": {"description": "Offer accepted"},
+          "409": {"description": "Offer expired, capacity reached, or order already assigned", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+        }
+      }
+    },
+    "/api/payments/webhook": {
+      "post": {
+        "summary": "Process a signed payment success event",
+        "parameters": [{"in": "header", "name": "X-Signature", "required": true, "schema": {"type": "string", "example": "t=1700000000,v1=<hex>"}}],
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/PaymentWebhook"}}}
+        },
+        "responses": {
+          "200": {"description": "Event accepted or already processed"},
+          "401": {"description": "Invalid signature", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "409": {"description": "Event ID reused or order not payable", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+        }
+      }
+    },
+    "/api/support/ask": {
+      "post": {
+        "summary": "Answer a grounded order support question",
+        "security": [{"BearerAuth": []}],
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/SupportQuestion"}}}
+        },
+        "responses": {
+          "200": {"description": "Database-grounded support answer", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/SupportAnswer"}}}},
+          "404": {"description": "Order not found", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+        }
+      }
+    }
   }
 }

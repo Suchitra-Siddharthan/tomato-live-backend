@@ -5,15 +5,27 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
 DB = os.environ.get("TOMATO_DB", "tomato.sqlite3")
-JWT_SECRET = os.environ.get("JWT_SECRET", "dev-only-change-me").encode()
-WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "whsec_aiopen_r2_test").encode()
+JWT_SECRET = os.environ.get("JWT_SECRET", "").encode()
+WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "").encode()
 EVAL_ENABLED = os.environ.get("ENABLE_EVAL_ACTORS", "false").lower() == "true"
 RATE_LIMIT_PER_MINUTE = int(os.environ.get('RATE_LIMIT_PER_MINUTE','120'))
 CORS_ORIGIN = os.environ.get('CORS_ORIGIN', '')
+BATCH_WINDOW_SECONDS = 0.5
+BATCH_RADIUS_METERS = 1000
+SURGE_RADIUS_METERS = 2000
 dispatch_queue: queue.Queue[str | None] = queue.Queue()
 worker_stop = threading.Event()
 rate_lock = threading.Lock()
 rate_hits: dict[str, list[float]] = {}
+next_rate_cleanup = 0.0
+
+def validate_config():
+    if len(JWT_SECRET) < 32:
+        raise RuntimeError("JWT_SECRET must contain at least 32 bytes")
+    if not WEBHOOK_SECRET:
+        raise RuntimeError("WEBHOOK_SECRET must be set")
+    if RATE_LIMIT_PER_MINUTE < 1:
+        raise RuntimeError("RATE_LIMIT_PER_MINUTE must be positive")
 
 def connect():
     c = sqlite3.connect(DB, timeout=30, check_same_thread=False)
@@ -29,13 +41,20 @@ def init_db():
         c.executescript('''
         CREATE TABLE IF NOT EXISTS actors(id TEXT PRIMARY KEY, role TEXT NOT NULL, token TEXT NOT NULL, capacity INTEGER NOT NULL DEFAULT 2, lat REAL, lng REAL, updated REAL);
         CREATE TABLE IF NOT EXISTS orders(id TEXT PRIMARY KEY, customer_id TEXT NOT NULL, restaurant_id TEXT NOT NULL, status TEXT NOT NULL, total REAL NOT NULL, lat REAL NOT NULL, lng REAL NOT NULL, created REAL NOT NULL, rider_id TEXT, version INTEGER NOT NULL DEFAULT 0, idem_key TEXT, UNIQUE(customer_id,idem_key));
-        CREATE TABLE IF NOT EXISTS offers(id TEXT PRIMARY KEY, order_id TEXT NOT NULL REFERENCES orders(id), rider_id TEXT NOT NULL REFERENCES actors(id), expires REAL NOT NULL, state TEXT NOT NULL DEFAULT 'OPEN', UNIQUE(order_id,rider_id));
+        CREATE TABLE IF NOT EXISTS offers(id TEXT PRIMARY KEY, order_id TEXT NOT NULL REFERENCES orders(id), rider_id TEXT NOT NULL REFERENCES actors(id), expires REAL NOT NULL, state TEXT NOT NULL DEFAULT 'OPEN', batch_id TEXT, UNIQUE(order_id,rider_id));
         CREATE TABLE IF NOT EXISTS payments(event_id TEXT PRIMARY KEY, order_id TEXT NOT NULL, received REAL NOT NULL);
         CREATE TABLE IF NOT EXISTS order_events(order_id TEXT NOT NULL REFERENCES orders(id), seq INTEGER NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL, at REAL NOT NULL, PRIMARY KEY(order_id,seq));
         CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status,created);
+        CREATE INDEX IF NOT EXISTS idx_orders_dispatch_area ON orders(status,lat,lng);
         CREATE INDEX IF NOT EXISTS idx_offers_rider ON offers(rider_id,state);
-        CREATE INDEX IF NOT EXISTS idx_actors_location ON actors(updated);
+        CREATE INDEX IF NOT EXISTS idx_offers_expiry ON offers(state,expires);
+        CREATE INDEX IF NOT EXISTS idx_actors_role_updated ON actors(role,updated);
         ''')
+        c.execute('DROP INDEX IF EXISTS idx_actors_location')
+        offer_columns={row['name'] for row in c.execute('PRAGMA table_info(offers)')}
+        if 'batch_id' not in offer_columns:
+            c.execute('ALTER TABLE offers ADD COLUMN batch_id TEXT')
+        c.execute('CREATE INDEX IF NOT EXISTS idx_offers_batch ON offers(batch_id)')
 
 def token_for(actor_id, role):
     # Standard compact HS256 JWTs; payload is authenticated and expiry checked.
@@ -59,15 +78,38 @@ def auth(token):
         return d
     except Exception: return None
 
+def emit_many(events):
+    if not events:
+        return
+    c=connect()
+    try:
+        c.execute('BEGIN IMMEDIATE')
+        for order_id,kind,data in events:
+            n=c.execute('SELECT COALESCE(MAX(seq),0)+1 FROM order_events WHERE order_id=?',(order_id,)).fetchone()[0]
+            now=time.time(); payload={'type':kind,'order_id':order_id,'at':now,**data}
+            c.execute('INSERT INTO order_events VALUES(?,?,?,?,?)',(order_id,n,kind,json.dumps(payload),now))
+        c.commit()
+    except Exception:
+        c.rollback()
+        raise
+    finally:
+        c.close()
+
 def emit(order_id, kind, data):
-    c=connect(); c.execute('BEGIN IMMEDIATE')
-    n=c.execute('SELECT COALESCE(MAX(seq),0)+1 FROM order_events WHERE order_id=?',(order_id,)).fetchone()[0]
-    now=time.time(); payload={'type':kind,'order_id':order_id,'at':now,**data}
-    c.execute('INSERT INTO order_events VALUES(?,?,?,?,?)',(order_id,n,kind,json.dumps(payload),now)); c.commit(); c.close()
+    emit_many([(order_id,kind,data)])
 
 def limited(ip):
+    global next_rate_cleanup
     now=time.time()
     with rate_lock:
+        if now>=next_rate_cleanup:
+            for subject,hits in list(rate_hits.items()):
+                recent=[hit for hit in hits if now-hit<60]
+                if recent:
+                    rate_hits[subject]=recent
+                else:
+                    rate_hits.pop(subject,None)
+            next_rate_cleanup=now+60
         hits=[x for x in rate_hits.get(ip,[]) if now-x<60]
         if len(hits)>=RATE_LIMIT_PER_MINUTE: rate_hits[ip]=hits; return True
         hits.append(now); rate_hits[ip]=hits; return False
@@ -86,8 +128,35 @@ def distance(a,b,x,y):
     p=math.pi/180; q=math.sin((x-a)*p/2)**2+math.cos(a*p)*math.cos(x*p)*math.sin((y-b)*p/2)**2
     return 6371000*2*math.asin(min(1, math.sqrt(q)))
 
+def surge_score(order_id):
+    c=connect()
+    try:
+        order=c.execute("SELECT lat,lng FROM orders WHERE id=? AND status='READY' AND rider_id IS NULL",(order_id,)).fetchone()
+        if not order:
+            return 0.0
+        now=time.time()
+        lat_delta=SURGE_RADIUS_METERS/111320
+        lng_delta=SURGE_RADIUS_METERS/(111320*max(0.1,math.cos(math.radians(order['lat']))))
+        bounds=(order['lat']-lat_delta,order['lat']+lat_delta,order['lng']-lng_delta,order['lng']+lng_delta)
+        demand_rows=c.execute("""SELECT lat,lng FROM orders
+            WHERE status='READY' AND rider_id IS NULL AND lat BETWEEN ? AND ? AND lng BETWEEN ? AND ?
+            AND NOT EXISTS (SELECT 1 FROM offers f WHERE f.order_id=orders.id AND f.state='OPEN' AND f.expires>?)""",(*bounds,now)).fetchall()
+        demand=sum(distance(order['lat'],order['lng'],row['lat'],row['lng'])<=SURGE_RADIUS_METERS for row in demand_rows)
+        riders=c.execute("""SELECT a.id,a.lat,a.lng,a.capacity,
+            (SELECT COUNT(*) FROM orders z WHERE z.rider_id=a.id AND z.status IN ('ACCEPTED','READY','PICKED_UP')) +
+            (SELECT COUNT(*) FROM offers f WHERE f.rider_id=a.id AND f.state='OPEN' AND f.expires>?) booked
+            FROM actors a WHERE a.role='rider' AND a.updated>? AND a.lat IS NOT NULL
+            AND a.lat BETWEEN ? AND ? AND a.lng BETWEEN ? AND ?""",(now,now-60,*bounds)).fetchall()
+        supply=sum(row['booked']<row['capacity'] and distance(order['lat'],order['lng'],row['lat'],row['lng'])<=SURGE_RADIUS_METERS for row in riders)
+        return demand/max(supply,1)
+    finally:
+        c.close()
+
+def prioritize_orders(order_ids):
+    return sorted(order_ids,key=surge_score,reverse=True)
+
 def dispatch(order_id):
-    """Single DB transaction claims one nearest online rider and creates an expiring offer."""
+    """Create a nearest-rider offer, batching up to two nearby same-restaurant orders."""
     c=connect()
     try:
         c.execute('BEGIN IMMEDIATE')
@@ -99,31 +168,89 @@ def dispatch(order_id):
         if pending: c.commit(); return
         restaurant=c.execute("SELECT lat,lng FROM actors WHERE id=? AND role='restaurant'",(o['restaurant_id'],)).fetchone()
         origin=(restaurant['lat'],restaurant['lng']) if restaurant and restaurant['lat'] is not None else (o['lat'],o['lng'])
+        lat_delta=BATCH_RADIUS_METERS/111320
+        lng_delta=BATCH_RADIUS_METERS/(111320*max(0.1,math.cos(math.radians(o['lat']))))
+        nearby=c.execute("""SELECT * FROM orders
+            WHERE restaurant_id=? AND status='READY' AND rider_id IS NULL
+            AND lat BETWEEN ? AND ? AND lng BETWEEN ? AND ?
+            AND NOT EXISTS (SELECT 1 FROM offers f WHERE f.order_id=orders.id AND f.state='OPEN' AND f.expires>?)""",
+            (o['restaurant_id'],o['lat']-lat_delta,o['lat']+lat_delta,o['lng']-lng_delta,o['lng']+lng_delta,now)).fetchall()
+        companions=sorted((row for row in nearby if row['id']!=order_id and distance(o['lat'],o['lng'],row['lat'],row['lng'])<=BATCH_RADIUS_METERS),key=lambda row:distance(o['lat'],o['lng'],row['lat'],row['lng']))
+        batch_orders=[o,*companions[:1]]
+        order_ids=[row['id'] for row in batch_orders]
+        placeholders=','.join('?' for _ in order_ids)
+        previous_offers={}
+        for row in c.execute(f"SELECT order_id,rider_id FROM offers WHERE order_id IN ({placeholders})",order_ids).fetchall():
+            previous_offers.setdefault(row['order_id'],set()).add(row['rider_id'])
         riders=c.execute("SELECT a.*, (SELECT COUNT(*) FROM orders z WHERE z.rider_id=a.id AND z.status IN ('ACCEPTED','READY','PICKED_UP')) + (SELECT COUNT(*) FROM offers f WHERE f.rider_id=a.id AND f.state='OPEN' AND f.expires>?) booked FROM actors a WHERE a.role='rider' AND a.updated>? AND a.lat IS NOT NULL",(now,now-60)).fetchall()
-        previously={x[0] for x in c.execute('SELECT rider_id FROM offers WHERE order_id=?',(order_id,)).fetchall()}
-        candidates=sorted(((distance(origin[0],origin[1],r['lat'],r['lng']),r) for r in riders if r['booked']<r['capacity'] and r['id'] not in previously),key=lambda item:item[0])
+        candidates=sorted(((distance(origin[0],origin[1],r['lat'],r['lng']),r) for r in riders if r['booked']<r['capacity'] and r['id'] not in previous_offers.get(order_id,set())),key=lambda item:item[0])
         for meters,r in candidates:
             if meters>10000: break
-            offer=uuid.uuid4().hex
+            slots=r['capacity']-r['booked']
+            selected=[batch_orders[0]]
+            if slots>1:
+                selected.extend(row for row in batch_orders[1:] if r['id'] not in previous_offers.get(row['id'],set()))
+            selected=selected[:slots]
+            batch_id=uuid.uuid4().hex if len(selected)>1 else None
+            created=[]
+            c.execute('SAVEPOINT rider_batch')
             try:
-                c.execute("INSERT INTO offers(id,order_id,rider_id,expires) VALUES(?,?,?,?)",(offer,order_id,r['id'],time.time()+30))
-                c.commit(); emit(order_id,'offer_created',{'offer_id':offer,'rider_id':r['id'],'expires_at':time.time()+30}); return
+                for selected_order in selected:
+                    offer=uuid.uuid4().hex
+                    inserted=c.execute("INSERT OR IGNORE INTO offers(id,order_id,rider_id,expires,batch_id) VALUES(?,?,?,?,?)",(offer,selected_order['id'],r['id'],time.time()+30,batch_id)).rowcount
+                    if inserted:
+                        created.append((selected_order['id'],offer))
+                if not any(created_order==order_id for created_order,_ in created):
+                    c.execute('ROLLBACK TO rider_batch')
+                    c.execute('RELEASE rider_batch')
+                    continue
+                c.execute('RELEASE rider_batch')
+                c.commit()
+                expires_at=time.time()+30
+                emit_many([(created_order,'offer_created',{'offer_id':offer,'rider_id':r['id'],'expires_at':expires_at}) for created_order,offer in created])
+                return
             except sqlite3.IntegrityError: c.rollback(); c.execute('BEGIN IMMEDIATE')
     finally: c.close()
 
 def worker():
+    pending={}
+    dispatch_at=None
+    next_expiry_scan=0.0
     while not worker_stop.is_set():
-        try: oid=dispatch_queue.get(timeout=1)
-        except queue.Empty: oid=None
-        if oid is None and worker_stop.is_set(): break
+        timeout=0.25
+        if dispatch_at is not None:
+            timeout=max(0,min(timeout,dispatch_at-time.monotonic()))
         try:
-            c=connect(); expired=c.execute("SELECT order_id FROM offers WHERE state='OPEN' AND expires<=?",(time.time(),)).fetchall()
-            for row in expired: c.execute("UPDATE offers SET state='EXPIRED' WHERE order_id=? AND state='OPEN' AND expires<=?",(row['order_id'],time.time())); dispatch_queue.put(row['order_id'])
-            c.commit(); c.close()
-            if oid: dispatch(oid)
-        except Exception as e: print('dispatch error:',e,flush=True)
-        finally:
-            if oid: dispatch_queue.task_done()
+            try:
+                oid=dispatch_queue.get(timeout=timeout)
+            except queue.Empty:
+                oid=None
+            if oid is None and worker_stop.is_set():
+                break
+            if oid is not None:
+                pending.setdefault(oid,None)
+                dispatch_queue.task_done()
+                if dispatch_at is None:
+                    dispatch_at=time.monotonic()+BATCH_WINDOW_SECONDS
+            now=time.monotonic()
+            if now>=next_expiry_scan:
+                c=connect()
+                expired=c.execute("SELECT DISTINCT order_id FROM offers WHERE state='OPEN' AND expires<=?",(time.time(),)).fetchall()
+                if expired:
+                    c.execute("UPDATE offers SET state='EXPIRED' WHERE state='OPEN' AND expires<=?",(time.time(),))
+                    for row in expired:
+                        pending.setdefault(row['order_id'],None)
+                    if dispatch_at is None:
+                        dispatch_at=time.monotonic()+BATCH_WINDOW_SECONDS
+                c.commit(); c.close()
+                next_expiry_scan=now+0.5
+            if pending and dispatch_at is not None and time.monotonic()>=dispatch_at:
+                order_ids=prioritize_orders(list(pending))
+                pending.clear(); dispatch_at=None
+                for oid in order_ids:
+                    dispatch(oid)
+        except Exception as e:
+            print('dispatch error:',e,flush=True)
 
 class Handler(BaseHTTPRequestHandler):
     server_version='TomatoLive/1.0'
@@ -229,6 +356,7 @@ class Handler(BaseHTTPRequestHandler):
                 if new not in allowed.get(o['status'],set()) or a['role']=='rider' and new=='CANCELLED': c.close(); return self.send_json(409,{'error':{'code':'INVALID_TRANSITION','message':'illegal order status transition'}})
                 changed=c.execute('UPDATE orders SET status=?,version=version+1 WHERE id=? AND version=?',(new,oid,o['version'])).rowcount
                 if not changed: c.rollback(); c.close(); return self.send_json(409,{'error':{'code':'CONCURRENT_UPDATE','message':'order changed concurrently'}})
+                if new=='CANCELLED': c.execute("UPDATE offers SET state='CLOSED' WHERE order_id=? AND state='OPEN'",(oid,))
                 c.commit(); c.close(); emit(oid,'status',{'status':new});
                 if new=='READY': dispatch_queue.put(oid)
                 elif new=='DELIVERED':
@@ -242,17 +370,15 @@ class Handler(BaseHTTPRequestHandler):
                 if not all(map(math.isfinite,(lat,lng))) or not(-90<=lat<=90 and -180<=lng<=180): return self.send_json(400,{'error':{'code':'VALIDATION_ERROR','message':'invalid coordinates'}})
                 c=connect(); prior=c.execute('SELECT updated FROM actors WHERE id=?',(rid,)).fetchone(); rejoined=not prior or prior['updated'] is None or prior['updated']<time.time()-60
                 c.execute('UPDATE actors SET lat=?,lng=?,updated=? WHERE id=?',(lat,lng,time.time(),rid)); c.commit()
-                active=c.execute("SELECT id,lat,lng FROM orders WHERE rider_id=? AND status IN ('ACCEPTED','READY','PICKED_UP')",(rid,)).fetchall()
                 ready=c.execute("SELECT id FROM orders o WHERE status='READY' AND rider_id IS NULL AND NOT EXISTS (SELECT 1 FROM offers f WHERE f.order_id=o.id AND f.state='OPEN') LIMIT 20").fetchall() if rejoined else []
                 c.close()
-                for order in active: emit(order['id'],'location',{'rider_id':rid,'lat':lat,'lng':lng,'eta_seconds':max(60,int(distance(lat,lng,order['lat'],order['lng'])/6))})
                 for order in ready: dispatch_queue.put(order['id'])
                 return self.send_json(200,{'updated':True})
             if '/offers/' in p and p.endswith('/accept'):
                 a=self.actor(['rider']); parts=p.split('/'); rid,offer_id=parts[3],parts[5]
                 if rid!=a['sub']: return self.send_json(403,{'error':{'code':'FORBIDDEN','message':'rider mismatch'}})
                 c=connect(); c.execute('BEGIN IMMEDIATE'); offer=c.execute('SELECT * FROM offers WHERE id=? AND rider_id=?',(offer_id,rid)).fetchone()
-                if not offer or offer['state']!='OPEN' or offer['expires']<time.time(): c.rollback(); c.close(); return self.send_json(409,{'error':{'code':'OFFER_EXPIRED','message':'offer expired or unavailable'}})
+                if not offer or offer['state']!='OPEN' or offer['expires']<=time.time(): c.rollback(); c.close(); return self.send_json(409,{'error':{'code':'OFFER_EXPIRED','message':'offer expired or unavailable'}})
                 active=c.execute("SELECT COUNT(*) FROM orders WHERE rider_id=? AND status IN ('ACCEPTED','READY','PICKED_UP')",(rid,)).fetchone()[0]; cap=c.execute('SELECT capacity FROM actors WHERE id=?',(rid,)).fetchone()[0]
                 if active>=cap: c.rollback(); c.close(); return self.send_json(409,{'error':{'code':'CAPACITY','message':'rider at capacity'}})
                 c.execute("UPDATE orders SET rider_id=?,version=version+1 WHERE id=? AND status='READY' AND rider_id IS NULL",(rid,offer['order_id']))
@@ -279,20 +405,32 @@ class Handler(BaseHTTPRequestHandler):
                 if a['role']!='admin' and a['sub'] not in (order['customer_id'],order['restaurant_id'],order['rider_id']): return self.send_json(403,{'error':{'code':'FORBIDDEN','message':'not permitted for this order'}})
                 try: last=int(self.headers.get('Last-Event-ID','0'))
                 except ValueError: last=0
+                rider_loc=None
+                if order['rider_id']:
+                    c=connect(); rider_loc=c.execute('SELECT lat,lng,updated FROM actors WHERE id=?',(order['rider_id'],)).fetchone(); c.close()
+                last_location_updated=rider_loc['updated'] if rider_loc and rider_loc['updated'] is not None else 0
                 self.send_response(200); self.send_header('Content-Type','text/event-stream'); self.send_header('Cache-Control','no-cache'); self.send_header('Connection','keep-alive')
                 if CORS_ORIGIN: self.send_header('Access-Control-Allow-Origin',CORS_ORIGIN)
                 self.end_headers()
-                if last==0:
-                    rider_loc=None
-                    if order['rider_id']:
-                        c=connect(); rider_loc=c.execute('SELECT lat,lng,updated FROM actors WHERE id=?',(order['rider_id'],)).fetchone(); c.close()
+                try:
                     snapshot={'type':'order_snapshot','order_id':oid,'status':order['status'],'rider_id':order['rider_id'],'rider_location':dict(rider_loc) if rider_loc else None,'eta_seconds':max(60,int(distance(rider_loc['lat'],rider_loc['lng'],order['lat'],order['lng'])/6)) if rider_loc and rider_loc['lat'] is not None else None,'total':order['total'],'at':time.time()}
                     self.wfile.write(('event: order_snapshot\ndata: '+json.dumps(snapshot)+'\n\n').encode()); self.wfile.flush()
-                for _ in range(300):
-                    c=connect(); batch=c.execute('SELECT seq,payload FROM order_events WHERE order_id=? AND seq>? ORDER BY seq LIMIT 100',(oid,last)).fetchall(); c.close()
-                    for row in batch: self.wfile.write(('id: %s\ndata: %s\n\n'%(row['seq'],row['payload'])).encode()); self.wfile.flush(); last=row['seq']
-                    if not batch: self.wfile.write(b': heartbeat\n\n'); self.wfile.flush()
-                    time.sleep(1)
+                    for _ in range(300):
+                        c=connect()
+                        batch=c.execute("SELECT seq,payload FROM order_events WHERE order_id=? AND seq>? AND kind<>'location' ORDER BY seq LIMIT 100",(oid,last)).fetchall()
+                        current=c.execute("""SELECT o.status,o.rider_id,o.lat order_lat,o.lng order_lng,
+                            a.lat rider_lat,a.lng rider_lng,a.updated rider_updated
+                            FROM orders o LEFT JOIN actors a ON a.id=o.rider_id WHERE o.id=?""",(oid,)).fetchone()
+                        c.close()
+                        for row in batch: self.wfile.write(('id: %s\ndata: %s\n\n'%(row['seq'],row['payload'])).encode()); self.wfile.flush(); last=row['seq']
+                        if current and current['rider_id'] and current['rider_updated'] and current['rider_updated']>last_location_updated:
+                            location={'type':'location','order_id':oid,'at':current['rider_updated'],'rider_id':current['rider_id'],'lat':current['rider_lat'],'lng':current['rider_lng'],'eta_seconds':max(60,int(distance(current['rider_lat'],current['rider_lng'],current['order_lat'],current['order_lng'])/6))}
+                            self.wfile.write(('event: location\ndata: '+json.dumps(location)+'\n\n').encode()); self.wfile.flush()
+                            last_location_updated=current['rider_updated']
+                        if not batch: self.wfile.write(b': heartbeat\n\n'); self.wfile.flush()
+                        time.sleep(1)
+                except (BrokenPipeError,ConnectionResetError,ConnectionAbortedError):
+                    return
                 return
             if p.startswith('/api/orders/'):
                 a=self.actor(['customer','restaurant','rider','admin']); oid=p.split('/')[-1]; c=connect(); o=c.execute('SELECT * FROM orders WHERE id=?',(oid,)).fetchone(); c.close()
@@ -309,6 +447,7 @@ class TomatoHTTPServer(ThreadingHTTPServer):
     allow_reuse_address=True
 
 if __name__=='__main__':
+    validate_config()
     init_db(); host=os.environ.get('HOST','0.0.0.0'); port=int(os.environ.get('PORT','8000'))
     dispatch_worker=threading.Thread(target=worker,name='tomato-dispatch-worker',daemon=True); dispatch_worker.start()
     httpd=TomatoHTTPServer((host,port),Handler)
