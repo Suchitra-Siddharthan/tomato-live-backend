@@ -42,3 +42,7 @@ The built-in HMAC tokens are for the challenge and should be replaced with the d
 ## OCI deployment
 
 See [deploy/oci/README.md](deploy/oci/README.md) for the Ubuntu ARM64 Always Free setup, systemd service, SQLite persistence, Nginx proxy, and HTTPS steps. The application binds to localhost on the VM, while Nginx exposes the API. Set `CORS_ORIGIN` only when a browser frontend needs cross-origin access.
+
+## Railway deployment
+
+See [deploy/railway/README.md](deploy/railway/README.md) for the Dockerfile-based setup, persistent SQLite volume configuration, required variables, health check, and Railway plan limitations. Attach a Railway volume at `/data` and set `TOMATO_DB=/data/tomato.sqlite3` before using the service.
