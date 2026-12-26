@@ -7,9 +7,15 @@ def request(base,method,path,data=None,token=None,headers=None):
     h={'Content-Type':'application/json',**(headers or {})}
     if token: h['Authorization']='Bearer '+token
     req=urllib.request.Request(base+path,data=payload,headers=h,method=method)
-    with urllib.request.urlopen(req,timeout=45) as res:
-        body=res.read()
-        return json.loads(body) if body and 'json' in res.headers.get('Content-Type','') else body
+    try:
+        with urllib.request.urlopen(req,timeout=45) as res:
+            body=res.read()
+            return json.loads(body) if body and 'json' in res.headers.get('Content-Type','') else body
+    except urllib.error.HTTPError as exc:
+        body=exc.read()
+        try: detail=json.loads(body)
+        except Exception: detail=body.decode(errors='replace')
+        raise RuntimeError(f'{method} {path} returned HTTP {exc.code}: {detail}') from exc
 
 def post(base,path,data,token=None,headers=None): return request(base,'POST',path,data,token,headers)
 def signed_payment(base,oid,total):
@@ -19,7 +25,8 @@ def signed_payment(base,oid,total):
     return request(base,'POST','/api/payments/webhook',body,headers={'X-Signature':f't={stamp},v1={sig}'})
 
 def main():
-    ap=argparse.ArgumentParser(); ap.add_argument('--base',default='http://localhost:8000'); ap.add_argument('--orders',type=int,default=200); ap.add_argument('--riders',type=int,default=100); ap.add_argument('--dispatch',action='store_true',help='also pay, mark ready and verify offers'); args=ap.parse_args(); base=args.base.rstrip('/'); started=time.time()
+    ap=argparse.ArgumentParser(); ap.add_argument('--base',default='http://localhost:8000'); ap.add_argument('--orders',type=int,default=200); ap.add_argument('--riders',type=int,default=100); ap.add_argument('--dispatch',action='store_true',help='also pay, mark ready and verify offers'); ap.add_argument('--accept',action='store_true',help='accept dispatch offers and verify persisted assignments and rider capacity (implies --dispatch)'); args=ap.parse_args(); base=args.base.rstrip('/'); started=time.time()
+    if args.accept: args.dispatch=True
     capacity=max(2,(args.orders+args.riders-1)//args.riders)
     actors=post(base,'/api/eval/actors',{'riders':args.riders,'restaurants':1,'customers':args.orders,'near':{'lat':40.7128,'lng':-74.0060},'rider_capacity':capacity})
     print(f"Actors provisioned: {args.riders} riders, {args.orders} customers",flush=True)
@@ -31,18 +38,64 @@ def main():
             except Exception: pass
             stop.wait(5)
     for rider in riders: threading.Thread(target=move,args=(rider,),daemon=True).start()
-    assigned={}; assignment_lock=threading.Lock(); monitor_stop=threading.Event(); deadline=time.time()+120
+    assigned={}; in_flight=set(); assignment_lock=threading.Lock(); monitor_stop=threading.Event(); deadline=[None]
+    offers_seen=set(); acceptance_attempts=0; accepted_responses=0; rejected={}; network_errors=[]; watcher_errors=[]
     def poll_one(rider):
         try: return rider,request(base,'GET',f"/api/riders/{rider['id']}/offers",token=rider['token'])['offers']
         except Exception: return rider,[]
     def monitor_offers():
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(10,len(riders))) as pool:
-            while not monitor_stop.is_set() and time.time()<deadline:
-                for rider,offers in pool.map(poll_one,riders):
-                    with assignment_lock:
-                        for offer in offers: assigned.setdefault(offer['order_id'],rider['id'])
-                if len(assigned)>=args.orders: break
-                time.sleep(.1)
+        nonlocal acceptance_attempts, accepted_responses
+        def watch_rider(rider):
+            nonlocal acceptance_attempts, accepted_responses
+            while not monitor_stop.is_set() and (deadline[0] is None or time.time()<deadline[0]):
+                try:
+                    offers=request(base,'GET',f"/api/riders/{rider['id']}/offers",token=rider['token'])['offers']
+                except Exception as exc:
+                    with assignment_lock: network_errors.append(str(exc))
+                    monitor_stop.wait(.5); continue
+                candidates=[]
+                with assignment_lock:
+                    for offer in offers:
+                        offers_seen.add(offer['offer_id'])
+                        oid=offer['order_id']
+                        if oid not in assigned and oid not in in_flight:
+                            in_flight.add(oid); candidates.append(offer)
+                for offer in candidates:
+                    oid=offer['order_id']
+                    if args.accept:
+                        with assignment_lock: acceptance_attempts+=1
+                        try:
+                            req=urllib.request.Request(base+f"/api/riders/{rider['id']}/offers/{offer['offer_id']}/accept",data=b'{}',headers={'Content-Type':'application/json','Authorization':'Bearer '+rider['token']},method='POST')
+                            with urllib.request.urlopen(req,timeout=45) as res: status=res.status; result=json.loads(res.read()); error=None
+                        except urllib.error.HTTPError as exc:
+                            try: result=json.loads(exc.read())
+                            except Exception: result={}
+                            status=exc.code; error=None
+                        except Exception as exc:
+                            status=0; result={}; error=str(exc)
+                        with assignment_lock:
+                            in_flight.discard(oid)
+                            if status==200 and result.get('accepted'):
+                                accepted_responses+=1; assigned[oid]=rider['id']
+                                if len(assigned)>=args.orders: monitor_stop.set()
+                            elif error:
+                                network_errors.append(error)
+                            else:
+                                code=result.get('error',{}).get('code',str(status))
+                                rejected[code]=rejected.get(code,0)+1
+                    else:
+                        with assignment_lock:
+                            assigned.setdefault(oid,rider['id'])
+                            in_flight.discard(oid)
+                            if len(assigned)>=args.orders: monitor_stop.set()
+                if monitor_stop.is_set(): break
+                monitor_stop.wait(.5)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(riders)) as pool:
+            futures=[pool.submit(watch_rider,rider) for rider in riders]
+            for future in concurrent.futures.as_completed(futures):
+                try: future.result()
+                except Exception as exc:
+                    with assignment_lock: watcher_errors.append(repr(exc))
     monitor=threading.Thread(target=monitor_offers,daemon=True) if args.dispatch else None
     if monitor: monitor.start()
     def create(i):
@@ -56,12 +109,26 @@ def main():
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool: order_ids=list(pool.map(create,range(args.orders)))
     print(f"Orders paid and ready: {len(order_ids)}",flush=True)
     if monitor:
-        monitor.join(max(0,deadline-time.time()))
+        deadline[0]=time.time()+120
+        monitor.join(120)
         monitor_stop.set(); monitor.join(timeout=2)
     stop.set()
     if args.dispatch:
-        print(f"Offers assigned: {len(assigned)}/{len(order_ids)}; riders: {len(riders)}; duplicate order offers: {len(order_ids)-len(assigned)}; elapsed: {time.time()-started:.1f}s")
-        if len(assigned)!=len(order_ids): raise SystemExit('Not every order received a dispatch offer within 120 seconds')
+        if args.accept:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(20,len(customers))) as pool:
+                persisted=list(pool.map(lambda item: request(base,'GET',f"/api/orders/{item[0]}",token=item[1]),zip(order_ids,[c['token'] for c in customers])))
+            rider_load={}
+            for order in persisted:
+                rider_id=order.get('rider_id')
+                if rider_id: rider_load[rider_id]=rider_load.get(rider_id,0)+1
+            unique_orders=len({order['id'] for order in persisted if order.get('rider_id')})
+            max_load=max(rider_load.values(),default=0)
+            persisted_count=sum(bool(o.get('rider_id')) for o in persisted)
+            print(f"Orders created: {len(order_ids)}; offer IDs observed: {len(offers_seen)}; acceptance requests attempted: {acceptance_attempts}; successful acceptance responses: {accepted_responses}; persisted rider assignments: {persisted_count}/{len(order_ids)}; unique assigned orders: {unique_orders}; max rider load: {max_load}/{capacity}; rejected offers: {rejected}; network errors: {len(network_errors)}; watcher errors: {watcher_errors[:5]}; elapsed: {time.time()-started:.1f}s")
+            if persisted_count!=len(order_ids) or unique_orders!=len(order_ids) or max_load>capacity: raise SystemExit('Not every order has one persisted rider assignment within rider capacity')
+        else:
+            print(f"Offers assigned: {len(assigned)}/{len(order_ids)}; riders: {len(riders)}; duplicate order offers: {len(order_ids)-len(assigned)}; elapsed: {time.time()-started:.1f}s")
+            if len(assigned)!=len(order_ids): raise SystemExit('Not every order received a dispatch offer within 120 seconds')
     else: print(f"Orders created: {len(order_ids)}; riders moving: {len(riders)}; elapsed: {time.time()-started:.1f}s")
 
 if __name__=='__main__': main()

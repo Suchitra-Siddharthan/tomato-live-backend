@@ -102,4 +102,10 @@ class DispatchBenchmark(unittest.TestCase):
         self.assertEqual(result.returncode,0,msg=result.stdout+'\n'+result.stderr+'\n'+pathlib.Path(self.log_path).read_text(errors='replace')[-5000:])
         self.assertIn('Offers assigned: 300/300',result.stdout)
 
+    def test_300_order_accepted_assignment_benchmark(self):
+        result=subprocess.run([sys.executable,str(ROOT/'simulator.py'),'--base',self.base,'--accept','--orders','300','--riders','100'],cwd=ROOT,capture_output=True,text=True,timeout=240)
+        self.assertEqual(result.returncode,0,msg=result.stdout+'\n'+result.stderr+'\n'+pathlib.Path(self.log_path).read_text(errors='replace')[-5000:])
+        self.assertIn('persisted rider assignments: 300/300',result.stdout)
+        self.assertIn('max rider load: 3/3',result.stdout)
+
 if __name__=='__main__': unittest.main()
