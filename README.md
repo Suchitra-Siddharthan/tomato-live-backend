@@ -1,63 +1,134 @@
-# Tomato Live dispatch backend
+# Tomato Live Backend
 
-Tomato Live is a single-deployable Python 3.11 API using the standard library, SQLite WAL, an asynchronous dispatch worker, and Server-Sent Events (SSE). It keeps the evaluation API contract and can be run locally without installing packages.
+Tomato Live is a single-instance Python 3.11 API for restaurant orders and rider dispatch. It uses the standard-library `http.server`, SQLite in WAL mode, a background dispatch worker, and Server-Sent Events (SSE). No third-party Python packages are required.
 
 ## Run locally
 
-Set a fresh JWT signing key of at least 32 bytes and the mock payment key required by the evaluation contract:
+Install Python 3.11 or newer. The server reads configuration from process environment variables; it does not load `.env` files itself. `.env.example` is a reference template.
+
+In PowerShell, set local values and start the service:
 
 ```powershell
-$bytes = New-Object byte[] 32
-$rng = [Security.Cryptography.RandomNumberGenerator]::Create()
-$rng.GetBytes($bytes)
-$env:JWT_SECRET = [Convert]::ToBase64String($bytes)
-$rng.Dispose()
-$env:WEBHOOK_SECRET = 'whsec_aiopen_r2_test'
-$env:ENABLE_EVAL_ACTORS = 'true'
+$env:HOST = '127.0.0.1'
+$env:PORT = '8000'
+$env:TOMATO_DB = '.\tomato-local.sqlite3'
+$env:JWT_SECRET = 'replace-with-a-random-value-at-least-32-bytes-long'
+$env:WEBHOOK_SECRET = 'replace-with-a-local-only-webhook-secret'
+$env:ENABLE_EVAL_ACTORS = 'false'
+$env:RATE_LIMIT_PER_MINUTE = '120'
 python server.py
 ```
 
-The service listens on port 8000 by default. Configure `PORT`, `HOST`, `TOMATO_DB`, `JWT_SECRET`, `WEBHOOK_SECRET`, `ENABLE_EVAL_ACTORS`, and `RATE_LIMIT_PER_MINUTE` through the environment. Startup fails if `JWT_SECRET` is shorter than 32 bytes, `WEBHOOK_SECRET` is missing, or the rate limit is not positive. Do not use test signing keys as production JWT credentials.
+`JWT_SECRET` must contain at least 32 bytes and `WEBHOOK_SECRET` must be non-empty. Generate unique local secrets; never copy production credentials into a local file or commit them. The server defaults to `HOST=0.0.0.0`, `PORT=8000`, `TOMATO_DB=tomato.sqlite3`, `ENABLE_EVAL_ACTORS=false`, and `RATE_LIMIT_PER_MINUTE=120`. `CORS_ORIGIN` is optional and defaults to empty. Railway supplies `PORT`; the Dockerfile sets `HOST` and `TOMATO_DB` for the mounted volume.
 
-`POST /api/eval/actors` is disabled unless `ENABLE_EVAL_ACTORS=true`. It provisions the evaluation actors and returns their bearer tokens. Keep it enabled for evaluation and disable it afterward.
+Check the service:
+
+```powershell
+Invoke-RestMethod http://localhost:8000/health
+```
+
+The API docs are at `http://localhost:8000/docs`; the OpenAPI document is at `http://localhost:8000/openapi.json`.
+
+## Local evaluation actors
+
+For a disposable local database only, enable the evaluation actor endpoint and request temporary actors:
+
+```powershell
+$env:ENABLE_EVAL_ACTORS = 'true'
+$actorRequest = @{
+  riders = 1
+  restaurants = 1
+  customers = 1
+  near = @{ lat = 40.7128; lng = -74.0060 }
+  rider_capacity = 2
+} | ConvertTo-Json -Depth 4
+
+$actors = Invoke-RestMethod `
+  -Method Post `
+  -Uri 'http://localhost:8000/api/eval/actors' `
+  -ContentType 'application/json' `
+  -Body $actorRequest
+
+$customerId = $actors.customers[0].id
+$customerToken = $actors.customers[0].token
+$restaurantId = $actors.restaurants[0].id
+$restaurantToken = $actors.restaurants[0].token
+$riderId = $actors.riders[0].id
+$riderToken = $actors.riders[0].token
+$customerHeaders = @{ Authorization = "Bearer $customerToken" }
+```
+
+The endpoint returns actor IDs and bearer tokens; it does not provide fixed test logins. Do not print or commit the returned tokens. **Do not use actor provisioning against a populated production database:** the current handler assigns coordinates to every rider and restaurant row whose latitude is null, not only the actors created by that request. Use a new disposable local database for this workflow.
 
 ## API contract
 
-All JSON errors use `{"error":{"code":"...","message":"..."}}`. Protected calls use `Authorization: Bearer <token>`.
+All JSON errors use `{"error":{"code":"...","message":"..."}}`. Protected routes use `Authorization: Bearer <token>`. The exact request and response schemas are in [openapi.json](openapi.json).
 
-* `POST /api/orders` (customer): JSON `{restaurant_id,lat,lng,total}` and an `Idempotency-Key` header. Orders start at `PENDING_PAYMENT`.
-* `POST /api/orders/{id}/status`: JSON `{status}`. Restaurant and assigned-rider roles are checked against the order. The legal fulfillment flow is `PLACED → ACCEPTED → READY → PICKED_UP → DELIVERED`; cancellation is available before pickup.
-* `POST /api/riders/{id}/location` (rider): JSON `{lat,lng}`. Location pings update the rider's latest coordinate and timestamp.
-* `GET /api/riders/{id}/offers` and `POST /api/riders/{id}/offers/{offerId}/accept` (rider). An offer expires after 30 seconds.
-* `GET /api/orders/{id}` and `GET /api/orders/{id}/track` (SSE). Tracking sends a current order snapshot, persisted order-state events and live rider locations/ETAs; clients can replay state events with `Last-Event-ID`.
-* `POST /api/payments/webhook`: body `{"id":"event-id","type":"payment.succeeded","data":{"order_id":"...","amount":12.5}}` and `X-Signature: t=<unix seconds>,v1=<hex>`. The signature is HMAC-SHA256 of `<t>.<raw request body>` using `WEBHOOK_SECRET`; signatures outside the five-minute clock window and reused event IDs are rejected or treated idempotently.
-* `POST /api/support/ask`: `{order_id,question}`. It reads persisted order state and rider location through `tool_lookup_order` and classifies delays through `tool_classify_delay`; it does not generate an order status.
-* `GET /docs` serves the API documentation and `GET /openapi.json` serves its OpenAPI 3.0.3 document. `GET /health` is the health check.
+| Method and path | Purpose |
+| --- | --- |
+| `POST /api/eval/actors` | Optional evaluation actors; disabled unless `ENABLE_EVAL_ACTORS=true`. |
+| `POST /api/orders` | Customer creates an order with `{restaurant_id,lat,lng,total}` and an `Idempotency-Key` header. |
+| `GET /api/orders/{id}` | Read an order by ID, subject to role and ownership checks. |
+| `POST /api/orders/{id}/status` | Advance or cancel an order using `{status}`. |
+| `POST /api/riders/{id}/location` | Rider submits `{lat,lng}`. |
+| `GET /api/riders/{id}/offers` | Return `{"offers":[{"offer_id":"...","order_id":"..."}]}` for that rider. |
+| `POST /api/riders/{id}/offers/{offerId}/accept` | Accept an open offer; the offer is bound to that rider. |
+| `GET /api/orders/{id}/track` | Authorized SSE order snapshot, status events, rider locations, and ETA. Supports `Last-Event-ID` replay for persisted events. |
+| `POST /api/payments/webhook` | Verify and process a signed `payment.succeeded` event. |
+| `POST /api/support/ask` | Answer order questions from persisted order and rider data. |
+| `GET /docs`, `GET /openapi.json`, `GET /health` | API documentation, OpenAPI schema, and health check. |
 
-The exact evaluation hook request and response examples are described in [openapi.json](openapi.json). The rider offer response remains `{"offers":[{"offer_id":"...","order_id":"..."}]}`. Paired orders are represented as two such offers to the same rider; the internal `batch_id` is not added to the required response shape.
+Order creation is idempotent per customer and idempotency key. A new order is `PENDING_PAYMENT`; a valid payment webhook moves it to `PLACED`. The fulfillment path is:
 
-## Dispatch, batching and surge
+```text
+PENDING_PAYMENT -> PLACED -> ACCEPTED -> READY -> PICKED_UP -> DELIVERED
+```
 
-READY orders are added to an in-process queue and dispatched by a background worker, not by the request handler. The worker collects a short 500 ms batch window, prioritizes zones with the highest ratio of nearby READY orders to available riders (within 2 km), and still chooses the nearest eligible rider within the 10 km dispatch radius.
+Cancellation is allowed before pickup according to the caller's role and current state. Invalid transitions are rejected.
 
-When that rider has enough capacity, the worker can offer two READY orders from the same restaurant whose delivery locations are within 1 km of each other as one internal route batch. Each order retains its own offer and must be accepted; capacity reservations include both open offers, so a rider is never offered more active work than their configured capacity. If an offer expires, the worker closes it and advances the order to another eligible rider.
+### Payment webhook
 
-Rider pings are designed for the required five-second interval: each ping updates one actor row. The SSE gateway reads the latest location and emits a live location/ETA event without appending a durable event for every ping. Riders with no ping in the last 60 seconds are excluded from dispatch. SQLite WAL and the location/dispatch indexes support the single-instance deployment; the queue, rate limiter, and live event stream are process-local, so do not run multiple replicas against this database.
+The body is `{"id":"event-id","type":"payment.succeeded","data":{"order_id":"...","amount":12.5}}`. The `X-Signature` header is `t=<unix-seconds>,v1=<hex>` where `v1` is HMAC-SHA256 over the exact raw request bytes prefixed by `<t>.`, using `WEBHOOK_SECRET`. Timestamps outside the five-minute window and invalid signatures are rejected. Event IDs are idempotent; reusing an event ID for a different order is rejected. Orders are not placed until payment succeeds.
 
-## Tests and simulator
+## AI support and usage trace
 
-Run the complete local integration suite using temporary databases:
+`POST /api/support/ask` accepts `{"order_id":"...","question":"Where is my order?"}`. The handler calls the database-backed `tool_lookup_order` and `tool_classify_delay` helpers; it does not call an external language model or invent a missing order status. The response's `tool_calls` field reports `lookup_order` and `classify_delay`. A missing order returns an error rather than a fabricated answer.
+
+There is no separate persistent AI prompt or usage log. The response's `tool_calls` field is the per-request tool trace; order and tracking events are stored separately in SQLite.
+
+## Feature and test status
+
+| Feature | Implementation and local evidence |
+| --- | --- |
+| Authentication and roles | HS256 bearer tokens, role and ownership checks; covered by `test_auth_roles_and_input_validation`. |
+| Order lifecycle and idempotency | Payment-gated state machine, cancellation, and per-customer idempotency; covered by integration tests. |
+| Rider locations | Latest coordinate stored per rider; riders without a ping for 60 seconds are excluded from dispatch; covered by offline-rider and location tests. |
+| Dispatch | Background queue/worker, 30-second offers, nearest eligible rider within 10 km of the restaurant location (falling back to the order coordinates), capacity reservation, and atomic acceptance; race and late-acceptance tests included. |
+| Tracking and ETA | Authorized SSE snapshot, persisted order events, rider location updates, replay, and ETA; covered by integration tests. |
+| Payments | Raw-body HMAC verification, timestamp window, amount validation, event idempotency; covered locally. No production webhook was sent for verification. |
+| AI support | Database-backed order lookup and delay classification; covered locally. No external LLM is used. |
+| Bonus features | Two-order same-route offers, surge-based queue priority, and per-process rate limiting; covered by local tests. |
+
+Run the complete local suite (it starts local servers with temporary databases):
 
 ```powershell
 python -m unittest -v
 ```
 
-The suite covers authentication and authorization, validation and rate limiting, payment verification/idempotency, order state and cancellation, dispatch races, offer expiry, batch pairing, surge ordering, SSE/ETA, the 200-order/100-rider simulator, and 300-order dispatch and accepted-assignment benchmarks.
+The suite includes dispatch race and expiry checks, payment and idempotency checks, SSE/ETA and support checks, the 200-order/100-rider simulator, and 300-order dispatch and accepted-assignment benchmarks. The latest recorded run on 2026-12-26 passed 11/11 tests, including both benchmarks. This is local test evidence, not proof that every authenticated workflow has been exercised against production.
 
-`python simulator.py --base http://localhost:8000` creates 200 orders and 100 riders that send location pings. Add `--dispatch` to pay the orders and verify rider offers, or `--accept` to accept offers and verify persisted assignments, uniqueness and rider capacity. Set `RATE_LIMIT_PER_MINUTE=2000` for the intentional dispatch burst.
+Run the simulator against a local server:
 
-## Deployment
+```powershell
+python simulator.py --base http://localhost:8000
+```
 
-See [deploy/railway/README.md](deploy/railway/README.md) for the Docker build, one-replica Railway service, `/data` persistent volume, environment settings and `/health` check. Railway deployment is a separate manual action; running tests or building the Docker image does not deploy anything.
+Add `--dispatch` to exercise payment and dispatch or `--accept` to accept offers and verify persisted assignments. For intentional benchmark bursts, configure `RATE_LIMIT_PER_MINUTE=2000` on the local test process only.
 
-The repository also retains a Render example in [render.yaml](render.yaml) and OCI instructions in [deploy/oci/README.md](deploy/oci/README.md).
+## Deployment and operational limits
+
+See [deploy/railway/README.md](deploy/railway/README.md) for Railway setup. The supported Railway configuration uses a single replica, a persistent volume mounted at `/data`, and `TOMATO_DB=/data/tomato.sqlite3`. Multiple replicas are not supported: the queue, rate limiter, and live event polling are process-local.
+
+The runtime was last live-verified on 2026-12-26 at commit `b833187ae9fa289c2346d6575c570c3b8c0e419d`: `/health`, `/docs`, and `/openapi.json` returned HTTP 200 and all required paths were present. Authenticated production order/dispatch/tracking/payment/support flows were not fully exercised; see the test-actor safety warning above. Documentation-only changes do not imply a Railway deployment.
+
+The repository also contains a Render example in [render.yaml](render.yaml) and OCI instructions in [deploy/oci/README.md](deploy/oci/README.md).
