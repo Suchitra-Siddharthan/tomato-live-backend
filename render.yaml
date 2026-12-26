@@ -1,0 +1,29 @@
+services:
+  - type: web
+    name: tomato-live-backend
+    runtime: python
+    plan: starter
+    buildCommand: pip install -r requirements.txt
+    startCommand: python server.py
+    healthCheckPath: /docs
+    disk:
+      name: tomato-live-data
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.11.11
+      - key: HOST
+        value: 0.0.0.0
+      - key: PORT
+        value: 10000
+      - key: TOMATO_DB
+        value: /var/data/tomato.sqlite3
+      - key: JWT_SECRET
+        generateValue: true
+      - key: WEBHOOK_SECRET
+        value: whsec_aiopen_r2_test
+      - key: ENABLE_EVAL_ACTORS
+        value: true
+      - key: RATE_LIMIT_PER_MINUTE
+        value: 2000
