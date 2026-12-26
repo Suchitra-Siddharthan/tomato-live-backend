@@ -2,7 +2,7 @@
 
 ## Runtime
 
-`server.py` is a single Python 3.10+ HTTP service built on the standard library. It uses SQLite in WAL mode for actors, orders, rider offers, payment event IDs, and persisted order events. A daemon worker consumes READY order IDs from an in-process queue, so dispatch work never runs in the request that changes an order to READY.
+`server.py` is a single Python 3.10+ HTTP service built on the standard library. It uses SQLite in WAL mode for actors, orders, rider offers, payment event IDs, and persisted order events. A daemon worker consumes READY order IDs from an in-process queue, so dispatch work never runs in the request that changes an order to READY. The worker starts only in the service entry point; SIGTERM stops the HTTP listener and signals the worker before process exit.
 
 ## Request and order flow
 
@@ -23,4 +23,4 @@ Bearer tokens are HS256 JWTs signed with `JWT_SECRET`. Each route checks the req
 
 ## Deployment notes
 
-Run one web instance with a persistent disk mounted at `/var/data` and set `TOMATO_DB=/var/data/tomato.sqlite3`. Keep the evaluation hook enabled only for the challenge period. Set strong secrets in the host's environment panel. The included `render.yaml` describes a single-instance Render deployment with persistent storage. Multi-instance scaling requires moving the dispatch queue and event stream to shared infrastructure such as Redis or a durable message broker.
+Run one web instance with a persistent filesystem and set `TOMATO_DB` to a path on it. Keep the evaluation hook enabled only for the challenge period. Set strong secrets in the host's environment. OCI instructions and systemd/Nginx files are in `deploy/oci/`. The existing `render.yaml` is retained for a separate Render option. Multi-instance scaling requires moving the dispatch queue and event stream to shared infrastructure such as Redis or a durable message broker.

@@ -1,6 +1,6 @@
 """Tomato Live dispatch API. Python 3.11+, standard library only."""
 from __future__ import annotations
-import base64, hashlib, hmac, json, math, os, queue, sqlite3, threading, time, uuid
+import base64, hashlib, hmac, json, math, os, queue, signal, sqlite3, threading, time, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
@@ -9,7 +9,9 @@ JWT_SECRET = os.environ.get("JWT_SECRET", "dev-only-change-me").encode()
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "whsec_aiopen_r2_test").encode()
 EVAL_ENABLED = os.environ.get("ENABLE_EVAL_ACTORS", "false").lower() == "true"
 RATE_LIMIT_PER_MINUTE = int(os.environ.get('RATE_LIMIT_PER_MINUTE','120'))
-dispatch_queue: queue.Queue[str] = queue.Queue()
+CORS_ORIGIN = os.environ.get('CORS_ORIGIN', '')
+dispatch_queue: queue.Queue[str | None] = queue.Queue()
+worker_stop = threading.Event()
 rate_lock = threading.Lock()
 rate_hits: dict[str, list[float]] = {}
 
@@ -21,6 +23,7 @@ def connect():
     return c
 
 def init_db():
+    os.makedirs(os.path.dirname(os.path.abspath(DB)), exist_ok=True)
     with connect() as c:
         c.execute('PRAGMA journal_mode=WAL')
         c.executescript('''
@@ -105,9 +108,10 @@ def dispatch(order_id):
     finally: c.close()
 
 def worker():
-    while True:
+    while not worker_stop.is_set():
         try: oid=dispatch_queue.get(timeout=1)
         except queue.Empty: oid=None
+        if oid is None and worker_stop.is_set(): break
         try:
             c=connect(); expired=c.execute("SELECT order_id FROM offers WHERE state='OPEN' AND expires<=?",(time.time(),)).fetchall()
             for row in expired: c.execute("UPDATE offers SET state='EXPIRED' WHERE order_id=? AND state='OPEN' AND expires<=?",(row['order_id'],time.time())); dispatch_queue.put(row['order_id'])
@@ -117,16 +121,17 @@ def worker():
         finally:
             if oid: dispatch_queue.task_done()
 
-init_db()
-threading.Thread(target=worker,daemon=True).start()
-
 class Handler(BaseHTTPRequestHandler):
     server_version='TomatoLive/1.0'
     def log_message(self,*args): pass
     def send_json(self,code,obj):
-        b=json.dumps(obj).encode(); self.send_response(code); self.send_header('Content-Type','application/json'); self.send_header('Content-Length',str(len(b))); self.send_header('Access-Control-Allow-Origin','*'); self.end_headers(); self.wfile.write(b)
+        b=json.dumps(obj).encode(); self.send_response(code); self.send_header('Content-Type','application/json'); self.send_header('Content-Length',str(len(b)))
+        if CORS_ORIGIN: self.send_header('Access-Control-Allow-Origin',CORS_ORIGIN)
+        self.end_headers(); self.wfile.write(b)
     def send_html(self,code,html):
-        b=html.encode(); self.send_response(code); self.send_header('Content-Type','text/html; charset=utf-8'); self.send_header('Content-Length',str(len(b))); self.send_header('Access-Control-Allow-Origin','*'); self.end_headers(); self.wfile.write(b)
+        b=html.encode(); self.send_response(code); self.send_header('Content-Type','text/html; charset=utf-8'); self.send_header('Content-Length',str(len(b)))
+        if CORS_ORIGIN: self.send_header('Access-Control-Allow-Origin',CORS_ORIGIN)
+        self.end_headers(); self.wfile.write(b)
     def body(self):
         n=int(self.headers.get('Content-Length','0'))
         if n>1_000_000: raise ValueError('body too large')
@@ -138,7 +143,9 @@ class Handler(BaseHTTPRequestHandler):
         if roles and a['role'] not in roles: raise PermissionError('forbidden')
         return a
     def do_OPTIONS(self):
-        self.send_response(204); self.send_header('Access-Control-Allow-Origin','*'); self.send_header('Access-Control-Allow-Headers','Authorization,Content-Type,Idempotency-Key,X-Signature'); self.send_header('Access-Control-Allow-Methods','GET,POST,OPTIONS'); self.end_headers()
+        self.send_response(204)
+        if CORS_ORIGIN: self.send_header('Access-Control-Allow-Origin',CORS_ORIGIN)
+        self.send_header('Access-Control-Allow-Headers','Authorization,Content-Type,Idempotency-Key,X-Signature'); self.send_header('Access-Control-Allow-Methods','GET,POST,OPTIONS'); self.end_headers()
     def do_POST(self):
         p=urlparse(self.path).path
         try:
@@ -255,6 +262,7 @@ class Handler(BaseHTTPRequestHandler):
         p=urlparse(self.path).path
         try:
             if p=='/docs': return self.send_html(200,'<!doctype html><meta charset="utf-8"><title>Tomato Live API</title><h1>Tomato Live API</h1><p>OpenAPI specification: <a href="/openapi.json">/openapi.json</a></p><p>Authenticated JSON API for orders, dispatch, rider locations, offers, payments, tracking, and support.</p>')
+            if p=='/health': return self.send_json(200,{'status':'ok'})
             if p=='/openapi.json':
                 with open(os.path.join(os.path.dirname(__file__),'openapi.json'),encoding='utf-8') as f: return self.send_json(200,json.load(f))
             if p=='/api/riders/'+p.split('/')[-2]+'/offers':
@@ -267,7 +275,9 @@ class Handler(BaseHTTPRequestHandler):
                 if a['role']!='admin' and a['sub'] not in (order['customer_id'],order['restaurant_id'],order['rider_id']): return self.send_json(403,{'error':{'code':'FORBIDDEN','message':'not permitted for this order'}})
                 try: last=int(self.headers.get('Last-Event-ID','0'))
                 except ValueError: last=0
-                self.send_response(200); self.send_header('Content-Type','text/event-stream'); self.send_header('Cache-Control','no-cache'); self.send_header('Connection','keep-alive'); self.send_header('Access-Control-Allow-Origin','*'); self.end_headers()
+                self.send_response(200); self.send_header('Content-Type','text/event-stream'); self.send_header('Cache-Control','no-cache'); self.send_header('Connection','keep-alive')
+                if CORS_ORIGIN: self.send_header('Access-Control-Allow-Origin',CORS_ORIGIN)
+                self.end_headers()
                 if last==0:
                     rider_loc=None
                     if order['rider_id']:
@@ -296,4 +306,12 @@ class TomatoHTTPServer(ThreadingHTTPServer):
 
 if __name__=='__main__':
     init_db(); host=os.environ.get('HOST','0.0.0.0'); port=int(os.environ.get('PORT','8000'))
-    print(f'Tomato Live listening on {host}:{port}',flush=True); TomatoHTTPServer((host,port),Handler).serve_forever()
+    dispatch_worker=threading.Thread(target=worker,name='tomato-dispatch-worker',daemon=True); dispatch_worker.start()
+    httpd=TomatoHTTPServer((host,port),Handler)
+    def request_shutdown(_signum,_frame):
+        threading.Thread(target=httpd.shutdown,name='tomato-http-shutdown',daemon=True).start()
+    signal.signal(signal.SIGTERM,request_shutdown)
+    print(f'Tomato Live listening on {host}:{port}',flush=True)
+    try: httpd.serve_forever(poll_interval=0.5)
+    finally:
+        worker_stop.set(); dispatch_queue.put(None); dispatch_worker.join(timeout=35); httpd.server_close()

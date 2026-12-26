@@ -38,3 +38,7 @@ Dispatch runs outside the HTTP request. SQLite `BEGIN IMMEDIATE`, conditional st
 ## Notes
 
 The built-in HMAC tokens are for the challenge and should be replaced with the deployment's JWT issuer. The mock payment signature verifies the exact raw request body and rejects stale signatures, mismatched amounts, and replays.
+
+## OCI deployment
+
+See [deploy/oci/README.md](deploy/oci/README.md) for the Ubuntu ARM64 Always Free setup, systemd service, SQLite persistence, Nginx proxy, and HTTPS steps. The application binds to localhost on the VM, while Nginx exposes the API. Set `CORS_ORIGIN` only when a browser frontend needs cross-origin access.
