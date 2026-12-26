@@ -7,15 +7,20 @@ def request(base,method,path,data=None,token=None,headers=None):
     h={'Content-Type':'application/json',**(headers or {})}
     if token: h['Authorization']='Bearer '+token
     req=urllib.request.Request(base+path,data=payload,headers=h,method=method)
-    try:
-        with urllib.request.urlopen(req,timeout=45) as res:
-            body=res.read()
-            return json.loads(body) if body and 'json' in res.headers.get('Content-Type','') else body
-    except urllib.error.HTTPError as exc:
-        body=exc.read()
-        try: detail=json.loads(body)
-        except Exception: detail=body.decode(errors='replace')
-        raise RuntimeError(f'{method} {path} returned HTTP {exc.code}: {detail}') from exc
+    attempts=3 if method=='GET' else 1
+    for attempt in range(attempts):
+        try:
+            with urllib.request.urlopen(req,timeout=45) as res:
+                body=res.read()
+                return json.loads(body) if body and 'json' in res.headers.get('Content-Type','') else body
+        except urllib.error.HTTPError as exc:
+            body=exc.read()
+            try: detail=json.loads(body)
+            except Exception: detail=body.decode(errors='replace')
+            raise RuntimeError(f'{method} {path} returned HTTP {exc.code}: {detail}') from exc
+        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError):
+            if attempt+1==attempts: raise
+            time.sleep(.2*(2**attempt))
 
 def post(base,path,data,token=None,headers=None): return request(base,'POST',path,data,token,headers)
 def signed_payment(base,oid,total):
@@ -124,7 +129,7 @@ def main():
             unique_orders=len({order['id'] for order in persisted if order.get('rider_id')})
             max_load=max(rider_load.values(),default=0)
             persisted_count=sum(bool(o.get('rider_id')) for o in persisted)
-            print(f"Orders created: {len(order_ids)}; offer IDs observed: {len(offers_seen)}; acceptance requests attempted: {acceptance_attempts}; successful acceptance responses: {accepted_responses}; persisted rider assignments: {persisted_count}/{len(order_ids)}; unique assigned orders: {unique_orders}; max rider load: {max_load}/{capacity}; rejected offers: {rejected}; network errors: {len(network_errors)}; watcher errors: {watcher_errors[:5]}; elapsed: {time.time()-started:.1f}s")
+            print(f"Orders created: {len(order_ids)}; offer IDs observed: {len(offers_seen)}; acceptance requests attempted: {acceptance_attempts}; successful acceptance responses: {accepted_responses}; persisted rider assignments: {persisted_count}/{len(order_ids)}; unique assigned orders: {unique_orders}; max rider load: {max_load}/{capacity}; rejected offers: {rejected}; network errors: {len(network_errors)}; network error samples: {network_errors[:5]}; watcher errors: {watcher_errors[:5]}; elapsed: {time.time()-started:.1f}s")
             if persisted_count!=len(order_ids) or unique_orders!=len(order_ids) or max_load>capacity: raise SystemExit('Not every order has one persisted rider assignment within rider capacity')
         else:
             print(f"Offers assigned: {len(assigned)}/{len(order_ids)}; riders: {len(riders)}; duplicate order offers: {len(order_ids)-len(assigned)}; elapsed: {time.time()-started:.1f}s")
